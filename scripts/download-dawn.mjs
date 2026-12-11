@@ -22,3 +22,8 @@ process.chdir(C.dir.dawn)
 execSync(`git apply --ignore-space-change --ignore-whitespace "${Path.join(C.dir.root, 'dawn.patch')}"`, {
 	stdio: 'inherit',
 })
+
+console.log("applying woodworks.patch (Dawn disk cache, X11 surface for @kmamal/sdl)")
+execSync(`git apply --ignore-space-change --ignore-whitespace "${Path.join(C.dir.root, 'woodworks.patch')}"`, {
+	stdio: 'inherit',
+})

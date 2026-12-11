@@ -1,0 +1,236 @@
+--- a/src/dawn/node/binding/GPUAdapter.cpp
++++ b/src/dawn/node/binding/GPUAdapter.cpp
+@@ -27,12 +27,25 @@
+ 
+ #include "src/dawn/node/binding/GPUAdapter.h"
+ 
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++#include <cstdint>
++#include <iterator>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
+ #include <limits>
+ #include <memory>
++#include <span>
+ #include <string>
++#include <system_error>
++#include <thread>
+ #include <unordered_set>
+ #include <utility>
+ #include <vector>
++#include <unistd.h>
+ 
+ #include "dawn/utils/ComboLimits.h"
+ #include "src/dawn/node/binding/Converter.h"
+@@ -85,6 +98,146 @@
+ namespace wgpu::binding {
+ 
+ ////////////////////////////////////////////////////////////////////////////////
++// Woodworks: persistent Dawn blob cache (pipeline / shader compilation results).
++// Enabled by the `cache-dir=<path>` flag (gpu.create(['cache-dir=...'])) or the DAWN_NODE_CACHE_DIR
++// environment variable. One file per key: [u32 keySize][key bytes][value bytes]. Dawn itself
++// wraps every value in a hash-prefixed payload, so a torn or corrupt file is detected as a miss.
++// `cache-log=1` / DAWN_NODE_CACHE_LOG=1 prints one line per hit/miss/store to stderr.
++////////////////////////////////////////////////////////////////////////////////
++namespace {
++
++struct DiskCache {
++    std::filesystem::path dir;
++    bool log = false;
++    std::atomic<uint64_t> hits{0}, misses{0}, stores{0}, storedBytes{0}, loadedBytes{0};
++};
++
++std::string KeyName(std::span<const std::byte> key) {
++    uint64_t a = 0xcbf29ce484222325ull, b = 0x84222325cbf29ce4ull;
++    for (std::byte c : key) {
++        a = (a ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
++        b = (b ^ static_cast<uint8_t>(c)) * 0x1000193ull;
++        b ^= b >> 29;
++    }
++    char buf[40];
++    std::snprintf(buf, sizeof(buf), "%016llx%016llx.blob", static_cast<unsigned long long>(a),
++                  static_cast<unsigned long long>(b));
++    return buf;
++}
++
++// Reads the whole entry; returns false on miss or when the stored key differs (hash collision).
++bool ReadEntry(const DiskCache& c,
++               std::span<const std::byte> key,
++               std::vector<char>& value) {
++    std::ifstream in(c.dir / KeyName(key), std::ios::binary);
++    if (!in) {
++        return false;
++    }
++    uint32_t keySize = 0;
++    in.read(reinterpret_cast<char*>(&keySize), sizeof(keySize));
++    if (!in || keySize != key.size()) {
++        return false;
++    }
++    std::vector<char> storedKey(keySize);
++    in.read(storedKey.data(), keySize);
++    if (!in || std::memcmp(storedKey.data(), key.data(), keySize) != 0) {
++        return false;
++    }
++    value.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++    return true;
++}
++
++DiskCache* GetDiskCache(const Flags& flags) {
++    static DiskCache* cache = [&]() -> DiskCache* {
++        std::string dir;
++        if (auto v = flags.Get("cache-dir")) {
++            dir = *v;
++        } else if (const char* e = std::getenv("DAWN_NODE_CACHE_DIR")) {
++            dir = e;
++        }
++        if (dir.empty()) {
++            return nullptr;
++        }
++        auto* c = new DiskCache();  // intentionally leaked: callbacks outlive every device
++        c->dir = dir;
++        std::error_code ec;
++        std::filesystem::create_directories(c->dir, ec);
++        if (ec) {
++            std::fprintf(stderr, "[dawn-cache] cannot create %s: %s\n", dir.c_str(),
++                         ec.message().c_str());
++            delete c;
++            return nullptr;
++        }
++        auto lg = flags.Get("cache-log");
++        c->log = (lg && *lg != "0") || (std::getenv("DAWN_NODE_CACHE_LOG") != nullptr);
++        if (c->log) {
++            std::fprintf(stderr, "[dawn-cache] dir=%s\n", dir.c_str());
++        }
++        return c;
++    }();
++    return cache;
++}
++
++size_t CacheLoad(std::span<const std::byte> key, std::span<std::byte> out, DiskCache* c) {
++    std::vector<char> value;
++    if (!ReadEntry(*c, key, value)) {
++        if (out.empty()) {  // Dawn asks for the size first, then for the data: count one miss
++            c->misses++;
++            if (c->log) {
++                std::fprintf(stderr, "[dawn-cache] miss key=%s (%zu B key)\n",
++                             KeyName(key).c_str(), key.size());
++            }
++        }
++        return 0;
++    }
++    if (out.empty()) {
++        return value.size();
++    }
++    size_t n = std::min(out.size(), value.size());
++    std::memcpy(out.data(), value.data(), n);
++    c->hits++;
++    c->loadedBytes += n;
++    if (c->log) {
++        std::fprintf(stderr, "[dawn-cache] hit  key=%s (%zu B)\n", KeyName(key).c_str(), n);
++    }
++    return n;
++}
++
++void CacheStore(std::span<const std::byte> key, std::span<const std::byte> value, DiskCache* c) {
++    std::string name = KeyName(key);
++    std::filesystem::path final = c->dir / name;
++    std::filesystem::path tmp =
++        c->dir / (name + ".tmp." + std::to_string(::getpid()) + "." +
++                  std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
++    {
++        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++        if (!out) {
++            return;
++        }
++        uint32_t keySize = static_cast<uint32_t>(key.size());
++        out.write(reinterpret_cast<const char*>(&keySize), sizeof(keySize));
++        out.write(reinterpret_cast<const char*>(key.data()), key.size());
++        out.write(reinterpret_cast<const char*>(value.data()), value.size());
++        if (!out) {
++            return;
++        }
++    }
++    std::error_code ec;
++    std::filesystem::rename(tmp, final, ec);  // atomic replace
++    if (ec) {
++        std::filesystem::remove(tmp, ec);
++        return;
++    }
++    c->stores++;
++    c->storedBytes += value.size();
++    if (c->log) {
++        std::fprintf(stderr, "[dawn-cache] store key=%s (%zu B)\n", name.c_str(), value.size());
++    }
++}
++
++}  // namespace
++
++////////////////////////////////////////////////////////////////////////////////
+ // wgpu::bindings::GPUAdapter
+ // TODO(crbug.com/dawn/1133): This is a stub implementation. Properly implement.
+ ////////////////////////////////////////////////////////////////////////////////
+@@ -225,6 +378,15 @@
+     DawnTogglesDescriptor deviceTogglesDesc = togglesLoader.GetDescriptor();
+     desc.nextInChain = &deviceTogglesDesc;
+ 
++    // Woodworks: chain the persistent blob cache when a cache directory is configured.
++    wgpu::DawnCacheDeviceDescriptor cacheDesc{};
++    if (DiskCache* diskCache = GetDiskCache(flags_)) {
++        cacheDesc.isolationKey = "dawn-node";
++        cacheDesc.SetDawnLoadCacheDataCallback(&CacheLoad, diskCache);
++        cacheDesc.SetDawnStoreCacheDataCallback(&CacheStore, diskCache);
++        deviceTogglesDesc.nextInChain = &cacheDesc;
++    }
++
+     std::unique_ptr<GPUDevice> gpu_device;
+     adapter_.RequestDevice(
+         &desc, wgpu::CallbackMode::AllowSpontaneous,
+--- a/src/dawn/sdl/utils.cpp
++++ b/src/dawn/sdl/utils.cpp
+@@ -16,10 +16,10 @@
+     };
+ #else
+     // Tagged payload shared with @kmamal/sdl (see sdl's window.native docs)
++    // @kmamal/sdl 0.11.x `window.native.gpu` payload: X11 only (also under XWayland).
+     struct NativeData {
+-        uint64_t subsystem;  // 1 = x11, 2 = wayland
+-        void* display;       // Display* | wl_display*
+-        uintptr_t window;    // Window XID | wl_surface*
++        void* display;       // Display*
++        uintptr_t window;    // Window XID
+     };
+ #endif
+ 
+@@ -39,24 +39,10 @@
+     descriptor.nextInChain = &source;
+     return instance.CreateSurface(&descriptor);
+ #else
+-#if defined(DAWN_USE_X11)
+-    if (native->subsystem == 1) {
+-        wgpu::SurfaceSourceXlibWindow source;
+-        source.display = native->display;
+-        source.window = native->window;
+-        descriptor.nextInChain = &source;
+-        return instance.CreateSurface(&descriptor);
+-    }
+-#endif
+-#if defined(DAWN_USE_WAYLAND)
+-    if (native->subsystem == 2) {
+-        wgpu::SurfaceSourceWaylandSurface source;
+-        source.display = native->display;
+-        source.surface = reinterpret_cast<void*>(native->window);
+-        descriptor.nextInChain = &source;
+-        return instance.CreateSurface(&descriptor);
+-    }
+-#endif
++    wgpu::SurfaceSourceXlibWindow source;
++    source.display = native->display;
++    source.window = native->window;
++    descriptor.nextInChain = &source;
+     return instance.CreateSurface(&descriptor);
+ #endif
+ }

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0-8",
+  "version": "1.0.0-8-ww.1",
   "name": "@kmamal/gpu",
   "description": "WebGPU for Node.js via Google Dawn",
   "keywords": [
@@ -12,7 +12,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com:kmamal/gpu.git"
+    "url": "git+ssh://git@github.com:lpenguin/gpu.git"
   },
   "main": "./src/index.js",
   "types": "./src/index.d.ts",

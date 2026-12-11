@@ -2,10 +2,30 @@ name: Build and upload
 
 on: workflow_dispatch
 
-jobs:
-  empty:
-    runs-on: ubuntu-latest
-    steps:
-      - run: 'echo "empty"'
+permissions:
+  contents: write
 
-# This file is empty on the master branch. Releases are made from the 'workflow' branch.
+jobs:
+  build:
+    name: Linux (x64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          variant: sccache
+          key: ubuntu-22.04-x64
+
+      - run: sudo apt-get update && sudo ./scripts/install-deps-ubuntu.sh
+
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+        run: npm run release
